@@ -177,7 +177,7 @@ item("Comp name").parent_folder = comps                      # move an item into
 item("clip.mp4").replace("/new/absolute/path/clip.mp4")      # relink footage to another file
 item("Old comp").remove()                                    # ASK FIRST. delete an item
 project.remove_unused_footage()                              # ASK FIRST. returns how many were removed
-project.reduce_project([item("Deliverable")])                # ASK FIRST. keep only these comps and what they use
+project.reduce_project(with_alternate_sources([item("Deliverable")]))  # ASK FIRST. bare reduce_project drops Essential Property Media Replacement items — see "Essential Properties" below
 
 # Comp
 copy = comp.duplicate(); copy.name = "Comp name_alt"
@@ -285,6 +285,48 @@ Some effects store a layer id in a parameter: a visible one (CC Page Turn's Back
 - Writing a layer id into a layer parameter (CC Page Turn's Back Page, Set Matte's layer) with `py_aep`: untested.
 
 CC Page Turn parameters, by match name `CC Page Turn-00NN`: `08` Controls (1 Classic UI, 2 separator, 3 Top Left, 4 Top Right, 5 Bottom Left, 6 Bottom Right Corner), `01` Fold Position, `02` Fold Direction, `03` Fold Radius, `04` Light Direction, `07` Render, `05` Back Page, `09` Back Opacity, `06` Paper Color. In a corner mode Fold Position is where the corner is dragged to and the fold sits halfway between, so a page that is fully away needs the corner dragged about two frame diagonals. **[verified by render]**
+
+### Essential Properties and Media Replacement (`ADBE Layer Overrides`)
+
+When a precomp exposes controls through the Essential Graphics panel, each layer using that precomp holds per-instance overrides under `ADBE Layer Overrides` (UI name `"Essential Properties"`): text (`ADBE EP Text Document`), scalar/vector/colour overrides (`ADBE Opacity`, `ADBE Vector Rect Size`, `ADBE Vector Fill Color`, ...), and Media Replacement slots (`ADBE Layer Source Alternate`). **[verified]**
+
+- **No-op round-trip:** `py_aep` 0.20.0 preserves Essential Graphics controller definitions (`LIST:CIFO`, `LIST:CIF2`, `LIST:CIF3`), layer override links (`LIST:OvG2`), and media-replacement `blsi` IDs byte-for-byte on `parse()` + `save()`. **[verified]**
+- **Reading and setting Media Replacement slots:** on an `ADBE Layer Source Alternate` property, `prop.value` is always `None`. The replacement item is stored as a 4-byte item ID in `blsi` (pointing to a wrapper `CompItem` that After Effects creates inside a `Media Replacement Comps` folder, which in turn contains the replacement `FootageItem`), and `py_aep` exposes it on `prop.alternate_source` (read/write on existing slots; returns `None` when unset or when the target item ID is missing from `project.items`). **[verified]**
+- **Critical bug in `project.reduce_project()` and `item.used_in`:** `CompItem._source_ids_for_linking()` in `py_aep` 0.20.0 scans only `ldta.source_id` (`layer.source`) and ignores `blsi`. As a result:
+  1. Bare `project.reduce_project([comp])` treats every `Media Replacement Comps` wrapper comp as unused and deletes both the wrapper comps and their footage items, leaving dangling non-zero `blsi` IDs on the layers so every Essential Property media slot silently falls back to the precomp's default image/clip in renders. **[verified by render]** (2026-12-22, AE 2026.5.4: 103 items deleted across 5 `Media Replacement Comps` folders; restoring those items fixed all 69 live avatar/video slots.)
+  2. `wrapper_comp.used_in` is always `[]`, so never delete comps solely because `not comp.used_in`, and if `alternate_source` points directly at a `FootageItem`, `project.remove_unused_footage()` will delete it as well. **[verified]**
+- **Safe `reduce_project` helper** — expand root comps with every `alternate_source` item before calling `reduce_project` **[verified]**:
+
+```python
+from py_aep.models.items.composition import CompItem
+
+def with_alternate_sources(roots):
+    keep = {}
+    queue = list(roots)
+    while queue:
+        it = queue.pop()
+        if it is None or it.id in keep:
+            continue
+        keep[it.id] = it
+        if isinstance(it, CompItem):
+            for lyr in it.layers:
+                src = getattr(lyr, "source", None)
+                if src is not None and src.id not in keep:
+                    queue.append(src)
+                for pg in getattr(lyr, "properties", []) or []:
+                    if pg.match_name in ("ADBE Layer Overrides", "ADBE Source Options Group"):
+                        for p in getattr(pg, "properties", []) or []:
+                            alt = getattr(p, "alternate_source", None)
+                            if alt is not None and alt.id not in keep:
+                                queue.append(alt)
+    return list(keep.values())
+
+project.reduce_project(with_alternate_sources([item("Deliverable")]))
+```
+
+- **Operations that preserve Essential Properties in `py_aep` 0.20.0:** no-op `parse()` + `save()`, `layer.duplicate()`, `layer.copy_to_comp(comp)`, `comp.duplicate()`, `project.consolidate_footage()`, and `project.remove_unused_footage()` (while the `Media Replacement Comps` wrapper comps exist) all preserve `ADBE Layer Overrides` values, `ADBE EP Text Document` text, and `blsi` targets intact. **[verified]**
+- **Guard tool (`tools/essential_props.py`):** use `safe_reduce_project(project, [comp])` (or `with_alternate_sources`) instead of bare `project.reduce_project()`, and run `uv run tools/essential_props.py check OLD.aep NEW.aep` alongside `uv run tools/aep_diff.py OLD.aep NEW.aep` after saving (`essential_props.py audit FILE.aep` flags dangling `blsi` IDs; `essential_props.py restore DONOR.aep BROKEN.aep OUT.aep` grafts stripped `Media Replacement Comps` back at the RIFX container level without re-serialising native AE chunks). **[verified]**
+- **Pre-render swaps drop overrides:** calling `layer.replace_source(footage_item)` to swap a precomp layer for a pre-rendered `.mov` discards per-instance `ADBE Layer Overrides` (footage layers have no Essential Graphics controllers, collapsing all instances to one state). Never pre-render-swap a precomp layer that carries active overrides; pre-render inside the precomp or bake each overridden instance separately. **[verified]**
 
 ### Gotchas found in production (MLA15, Nov 2026) **[verified by render]**
 
@@ -439,3 +481,13 @@ ffprobe -v error -select_streams v:0 -count_frames \
 - `aep-validate project.aep reference.json`: checks what `py_aep` reads against values exported from After Effects by script. **[unverified]**
 
 Run one without installing: `uvx --from py-aep==0.20.0 aep-visualize project.aep`. **[verified]**
+
+### RIFX chunk notes discovered in production **[verified]**
+
+- **Essential Graphics & Essential Properties:**
+  - On a controller precomp (`LIST:Item`): `LIST:CIFO`, `LIST:CIF2`, `LIST:CIF3` define the Essential Graphics controllers and their UUIDs.
+  - On an instance layer (`LIST:Layr` → `LIST:tdgp`): `tdmn` = `"ADBE Layer Overrides\0"`, followed by `LIST:OvG2` (`CprC` uint32 controller count + one `LIST:CPrp` → `Utf8` 36-byte UUID per controller) and `LIST:tdgp` containing the override property streams.
+  - On a Media Replacement property (`tdmn` = `"ADBE Layer Source Alternate\0"`): `blsv` (4B version = `1`), `blsi` (4B big-endian `uint32` item ID of the replacement wrapper `CompItem` in `Media Replacement Comps`, or `0` for default), and `LIST:tdbs` (`cdat` is 4 zero bytes).
+- **Folder item records (`LIST:Fold` and `LIST:Sfdr`) and file envelope:**
+  - Inside `LIST:Fold` (after 14-byte `fdta`) and inside every folder's `LIST:Sfdr`, each `LIST:Item` chunk is immediately followed by 7 sibling folder-view chunks: `fvdv` (4B), `fiop` (1B), `ftts` (4B), `foac` (1B), `fiac` (1B), `fipc` (2B), `fifl` (4B). Grafting or filtering `LIST:Item` chunks inside `LIST:Sfdr` without keeping each item paired with its trailing `fvdv..fifl` tuple causes After Effects (verified on 26.5.4 and 27.0.1) to skip the modified folder sections with `"your project file is apparently damaged (skipped sections: N)"` and `"missing data in file"`.
+  - After Effects appends an XMP metadata packet (`<?xpacket ...`) after `8 + rifx_size` at the end of the file, and text document chunks (`btdk`) begin with the bytes `LIST....btdk` whose body is opaque binary data rather than standard child RIFX chunks.

@@ -37,7 +37,7 @@ PlaceholderSource has no members of its own in the guide.
 | Project.itemByID | Project | `project.items[id]` (read) | changes nothing | lookup by id; no file change |
 | Project.layerByID | Project | `Project.layer_by_id` (method) | changes nothing | lookup by id; no file change |
 | Project.listColorProfiles | Project | `Project.list_color_profiles` (method) | changes nothing | reads the colour profile list; no file change |
-| Project.reduceProject | Project | `Project.reduce_project` (method) | render | aep-decode/AGENTS.md:180,Verified edits |
+| Project.reduceProject | Project | `Project.reduce_project` (method) | render | aep-decode/AGENTS.md:180,Verified edits. Caveat (verified 2026-12-22, AE 26.5.4): CompItem._source_ids_for_linking() omits `blsi` (`ADBE Layer Source Alternate`), so bare reduce_project deletes `Media Replacement Comps` wrapper comps and their footage; expand `items_to_keep` with `Property.alternate_source` targets first (aep-decode/AGENTS.md:Essential Properties section) |
 | Project.removeUnusedFootage | Project | `Project.remove_unused_footage` (method) | render | aep-decode/AGENTS.md:179,Verified edits |
 | Project.replaceFont | Project | `Project.replace_font` (method) | render | aep-decode/proofs/ae2/a1/e10.py: a text layer set to ArialMT read style.font.length 7 (35 percent, 88) in After Effects; after replace_font('ArialMT', 'CourierNewPSMT') it read 14 (70 percent, 179); returns True |
 | Project.save | Project | `Project.save` (method) | render | after-effects.md:70; aep-decode/AGENTS.md:188,189 (every verified edit is saved by project.save and then rendered) |
